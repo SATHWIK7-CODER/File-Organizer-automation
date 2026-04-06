@@ -1,1 +1,382 @@
+"""
+╔══════════════════════════════════════════════════════╗
+║           FILE ORGANIZER - Python Automation          ║
+║     Scan → Detect → Sort → Log → Done                ║
+╚══════════════════════════════════════════════════════╝
+"""
 
+import os
+import shutil
+import logging
+import hashlib
+import json
+import argparse
+from pathlib import Path
+from datetime import datetime
+
+
+# ─── DEFAULT CATEGORY MAP ────────────────────────────────────────────────────
+
+DEFAULT_CATEGORIES = {
+    "Images":     [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg",
+                   ".webp", ".tiff", ".ico", ".heic", ".raw"],
+    "Videos":     [".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv",
+                   ".webm", ".m4v", ".mpeg", ".3gp"],
+    "Audio":      [".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a",
+                   ".wma", ".opus", ".aiff"],
+    "Documents":  [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+                   ".pptx", ".txt", ".odt", ".rtf", ".csv", ".md"],
+    "Archives":   [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2",
+                   ".xz", ".iso", ".dmg"],
+    "Code":       [".py", ".js", ".ts", ".html", ".css", ".java",
+                   ".c", ".cpp", ".h", ".json", ".xml", ".yaml",
+                   ".yml", ".sh", ".bat", ".sql", ".php", ".rb",
+                   ".go", ".rs", ".swift", ".kt"],
+    "Executables":[".exe", ".msi", ".apk", ".deb", ".rpm", ".app"],
+    "Fonts":      [".ttf", ".otf", ".woff", ".woff2", ".eot"],
+    "3D_Models":  [".obj", ".fbx", ".stl", ".blend", ".dae", ".gltf"],
+}
+
+
+# ─── LOGGER SETUP ────────────────────────────────────────────────────────────
+
+def setup_logger(log_dir: Path) -> logging.Logger:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = log_dir / f"organizer_{timestamp}.log"
+
+    logger = logging.getLogger("FileOrganizer")
+    logger.setLevel(logging.DEBUG)
+
+    # File handler – full detail
+    fh = logging.FileHandler(log_file, encoding="utf-8")
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    ))
+
+    # Console handler – concise
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter("%(message)s"))
+
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+
+    logger.info(f"Log file: {log_file}")
+    return logger
+
+
+# ─── HELPERS ─────────────────────────────────────────────────────────────────
+
+def file_md5(path: Path, chunk: int = 65536) -> str:
+    """Return MD5 hash of a file for duplicate detection."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while data := f.read(chunk):
+            h.update(data)
+    return h.hexdigest()
+
+
+def resolve_duplicate(dest: Path) -> Path:
+    """
+    If dest already exists, append _1, _2, … until the name is free.
+    Example: report.pdf → report_1.pdf → report_2.pdf
+    """
+    if not dest.exists():
+        return dest
+    stem, suffix = dest.stem, dest.suffix
+    counter = 1
+    while True:
+        candidate = dest.with_name(f"{stem}_{counter}{suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def get_category(extension: str, categories: dict) -> str:
+    """Map a file extension to its folder category."""
+    ext = extension.lower()
+    for category, extensions in categories.items():
+        if ext in extensions:
+            return category
+    return "Misc"
+
+
+def load_custom_categories(config_path: str) -> dict:
+    """Load a JSON config file that overrides/extends the default categories."""
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Config not found: {config_path}")
+    with open(path, "r", encoding="utf-8") as f:
+        custom = json.load(f)
+    merged = {**DEFAULT_CATEGORIES}
+    for cat, exts in custom.items():
+        if cat in merged:
+            merged[cat] = list(set(merged[cat] + exts))
+        else:
+            merged[cat] = exts
+    return merged
+
+
+# ─── CORE ORGANIZER ──────────────────────────────────────────────────────────
+
+class FileOrganizer:
+    def __init__(
+        self,
+        source_dir: str,
+        dest_dir: str = None,
+        categories: dict = None,
+        skip_duplicates: bool = False,
+        dry_run: bool = False,
+        recursive: bool = False,
+        log_dir: str = None,
+    ):
+        self.source = Path(source_dir).resolve()
+        self.dest   = Path(dest_dir).resolve() if dest_dir else self.source
+        self.categories   = categories or DEFAULT_CATEGORIES
+        self.skip_dupes   = skip_duplicates
+        self.dry_run      = dry_run
+        self.recursive    = recursive
+
+        log_root = Path(log_dir) if log_dir else self.dest / "_logs"
+        self.logger = setup_logger(log_root)
+
+        # Stats
+        self.stats = {
+            "moved":     0,
+            "skipped":   0,
+            "duplicates":0,
+            "errors":    0,
+        }
+        self.move_log = []   # list of dicts for JSON export
+
+    # ── scan ─────────────────────────────────────────────────────────────────
+
+    def _iter_files(self):
+        """Yield all files to process (recursive or flat)."""
+        if self.recursive:
+            for root, dirs, files in os.walk(self.source):
+                # Don't descend into already-organised category folders
+                dirs[:] = [d for d in dirs if d not in self.categories
+                           and d != "_logs"]
+                for name in files:
+                    yield Path(root) / name
+        else:
+            for item in self.source.iterdir():
+                if item.is_file():
+                    yield item
+
+    # ── organise ─────────────────────────────────────────────────────────────
+
+    def organise(self):
+        banner = (
+            "\n┌─────────────────────────────────────────┐\n"
+            "│          FILE ORGANIZER STARTING         │\n"
+            "└─────────────────────────────────────────┘"
+        )
+        self.logger.info(banner)
+        self.logger.info(f"  Source : {self.source}")
+        self.logger.info(f"  Dest   : {self.dest}")
+        self.logger.info(f"  Dry run: {self.dry_run}")
+        self.logger.info(f"  Recurse: {self.recursive}\n")
+
+        for file_path in self._iter_files():
+            self._process_file(file_path)
+
+        self._print_summary()
+        self._export_json_log()
+
+    def _process_file(self, file_path: Path):
+        try:
+            category  = get_category(file_path.suffix, self.categories)
+            target_dir = self.dest / category
+            target     = target_dir / file_path.name
+
+            # ── duplicate by hash ──────────────────────────────────────────
+            if target.exists():
+                src_hash  = file_md5(file_path)
+                dest_hash = file_md5(target)
+
+                if src_hash == dest_hash:
+                    if self.skip_dupes:
+                        self.logger.info(
+                            f"  [SKIP-DUP] {file_path.name}  (identical file exists)"
+                        )
+                        self.stats["duplicates"] += 1
+                        self.stats["skipped"]    += 1
+                        return
+                    else:
+                        # rename with _hash suffix to keep both
+                        target = resolve_duplicate(target)
+                        self.logger.info(
+                            f"  [DUP-KEEP] {file_path.name} → {target.name}"
+                        )
+                        self.stats["duplicates"] += 1
+                else:
+                    # same name, different content → auto-rename
+                    target = resolve_duplicate(target)
+
+            # ── move ──────────────────────────────────────────────────────
+            action = "DRY-RUN" if self.dry_run else "MOVED"
+            self.logger.info(
+                f"  [{action}] {file_path.relative_to(self.source)} "
+                f"→ {category}/{target.name}"
+            )
+            self.logger.debug(f"    Full path: {file_path} → {target}")
+
+            if not self.dry_run:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(file_path), str(target))
+
+            self.stats["moved"] += 1
+            self.move_log.append({
+                "original"   : str(file_path),
+                "destination": str(target),
+                "category"   : category,
+                "size_bytes" : file_path.stat().st_size if file_path.exists() else 0,
+                "timestamp"  : datetime.now().isoformat(),
+            })
+
+        except PermissionError as e:
+            self.logger.error(f"  [PERM-ERR] {file_path.name}: {e}")
+            self.stats["errors"] += 1
+        except Exception as e:
+            self.logger.error(f"  [ERROR]    {file_path.name}: {e}")
+            self.stats["errors"] += 1
+
+    # ── summary ──────────────────────────────────────────────────────────────
+
+    def _print_summary(self):
+        s = self.stats
+        summary = (
+            "\n┌─────────────────────────────────────────┐\n"
+            "│                 SUMMARY                  │\n"
+            "├─────────────────────────────────────────┤\n"
+            f"│  ✔ Moved        : {s['moved']:<24}│\n"
+            f"│  ⊘ Skipped      : {s['skipped']:<24}│\n"
+            f"│  ⧉ Duplicates   : {s['duplicates']:<24}│\n"
+            f"│  ✖ Errors       : {s['errors']:<24}│\n"
+            "└─────────────────────────────────────────┘"
+        )
+        self.logger.info(summary)
+
+    def _export_json_log(self):
+        if self.dry_run or not self.move_log:
+            return
+        log_path = self.dest / "_logs" / "move_history.json"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Append to existing JSON log if present
+        existing = []
+        if log_path.exists():
+            with open(log_path, "r", encoding="utf-8") as f:
+                try:
+                    existing = json.load(f)
+                except json.JSONDecodeError:
+                    pass
+
+        existing.extend(self.move_log)
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(existing, f, indent=2, ensure_ascii=False)
+
+        self.logger.info(f"\n  JSON log saved → {log_path}")
+
+
+# ─── UNDO UTILITY ────────────────────────────────────────────────────────────
+
+def undo_last_session(log_file: str, dry_run: bool = False):
+    """
+    Reverse the last organise session by reading move_history.json.
+    Usage:  python file_organizer.py --undo --log-dir <dest>/_logs
+    """
+    path = Path(log_file)
+    if not path.exists():
+        print(f"[UNDO] Log not found: {path}")
+        return
+
+    with open(path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+
+    print(f"[UNDO] Reversing {len(records)} moves …")
+    errors = 0
+    for rec in reversed(records):          # reverse order for safety
+        src  = Path(rec["destination"])
+        dest = Path(rec["original"])
+        if src.exists():
+            action = "DRY-RUN" if dry_run else "RESTORED"
+            print(f"  [{action}] {src.name} → {dest.parent}")
+            if not dry_run:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dest))
+        else:
+            print(f"  [MISSING] {src}  (skip)")
+            errors += 1
+
+    if not dry_run:
+        path.unlink()          # remove log after successful undo
+        print(f"\n[UNDO] Done. {errors} file(s) were missing.")
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="file_organizer",
+        description="🗂  Automatically organise a messy folder into typed sub-folders.",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
+    p.add_argument("source",
+        nargs="?", default=".",
+        help="Directory to organise (default: current directory)")
+    p.add_argument("-d", "--dest",
+        help="Destination root (default: same as source)")
+    p.add_argument("-c", "--config",
+        help="Path to a JSON file with custom categories")
+    p.add_argument("--skip-duplicates", action="store_true",
+        help="Skip files that are identical to an existing destination file")
+    p.add_argument("--dry-run", action="store_true",
+        help="Preview moves without touching the file system")
+    p.add_argument("-r", "--recursive", action="store_true",
+        help="Recursively scan sub-folders")
+    p.add_argument("--log-dir",
+        help="Custom directory to store log files")
+    p.add_argument("--undo", action="store_true",
+        help="Reverse the last session (reads _logs/move_history.json)")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args   = parser.parse_args()
+
+    # ── UNDO mode ─────────────────────────────────────────────────────────
+    if args.undo:
+        log_dir  = args.log_dir or (
+            (Path(args.dest) if args.dest else Path(args.source)) / "_logs"
+        )
+        log_file = Path(log_dir) / "move_history.json"
+        undo_last_session(str(log_file), dry_run=args.dry_run)
+        return
+
+    # ── ORGANISE mode ─────────────────────────────────────────────────────
+    categories = DEFAULT_CATEGORIES
+    if args.config:
+        categories = load_custom_categories(args.config)
+        print(f"[CONFIG] Loaded custom categories from {args.config}")
+
+    organizer = FileOrganizer(
+        source_dir      = args.source,
+        dest_dir        = args.dest,
+        categories      = categories,
+        skip_duplicates = args.skip_duplicates,
+        dry_run         = args.dry_run,
+        recursive       = args.recursive,
+        log_dir         = args.log_dir,
+    )
+    organizer.organise()
+
+
+if __name__ == "__main__":
+    main()
